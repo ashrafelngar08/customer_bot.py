@@ -221,6 +221,22 @@ def init_db():
         # Migration: extra holds category/custom_fields (JSON) so the catalog
         # watch can also report changes to those, not just name/price/description.
         conn.execute("ALTER TABLE api_catalog_snapshot ADD COLUMN IF NOT EXISTS extra TEXT NOT NULL DEFAULT ''")
+        # Migrations for the automatic xprostore import (api_import.py):
+        #  variants.api_auto: 0 = manual/not managed, 1 = fully managed by the
+        #    importer (name/description/price/visibility follow xprostore),
+        #    2 = was imported but the owner switched auto-sync OFF for it.
+        #  variants.api_field_key: the key of the customer-input field the API
+        #    declares for this service (custom_field_values uses it).
+        #  services.api_auto / categories.api_category_id: same idea for the
+        #    product and the category an imported service lives in.
+        conn.execute("ALTER TABLE variants ADD COLUMN IF NOT EXISTS api_auto INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE variants ADD COLUMN IF NOT EXISTS api_field_key TEXT")
+        conn.execute("ALTER TABLE services ADD COLUMN IF NOT EXISTS api_auto INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE categories ADD COLUMN IF NOT EXISTS api_category_id TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL DEFAULT ''
+        )""")
         # Seed starter categories/services only on first run
         row = conn.execute("SELECT COUNT(*) c FROM categories").fetchone()
         if row["c"] == 0:
@@ -481,7 +497,7 @@ def delete_variant(variant_id: int):
 
 def update_variant_field(variant_id: int, field: str, value):
     allowed = {"name_ar", "name_en", "details_ar", "details_en", "price_egp", "stock", "requires_email",
-               "requires_link", "hidden", "api_service_id"}
+               "requires_link", "hidden", "api_service_id", "api_auto", "api_field_key"}
     if field not in allowed:
         raise ValueError("field not allowed")
     with get_conn() as conn:
@@ -512,6 +528,23 @@ def list_api_linked_variants():
             "SELECT * FROM variants WHERE api_service_id IS NOT NULL AND api_service_id != ''"
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------------- Settings (small key/value store) ----------------
+
+def get_setting(key: str, default: str = "") -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+
+def set_setting(key: str, value: str):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+            (key, str(value)),
+        )
 
 
 # ---------------- Orders ----------------
