@@ -37,6 +37,7 @@ import logging
 from telegram import Bot
 from telegram.error import TelegramError
 
+import api_import
 import config
 import db
 import xprostore_api
@@ -218,6 +219,9 @@ async def check_catalog_changes(admin_bot: Bot, force_report: bool = False):
             lines.extend("   " + x for x in d)
             lines.append("")
 
+    if lines and not force_report and api_import.is_enabled():
+        log.info("catalog check: auto import is on - its report covers these changes, skipping the duplicate alert")
+        lines = []
     if lines:
         flagged = [sid for sid in (removed_ids + list(changed)) if sid in linked_ids]
         if flagged:
@@ -337,6 +341,28 @@ async def _notify_customer(order: dict, text: str):
         log.error("could not notify customer for order #%s: %s", order["id"], e)
 
 
+async def sync_import(admin_bot: Bot):
+    """Automatic import: keeps the shop's xprostore-managed services (names,
+    descriptions, selling prices, visibility, new/removed services) in line
+    with the live catalogue. Only runs after the owner switched it on."""
+    if not api_import.is_enabled():
+        return
+    try:
+        report = await asyncio.to_thread(api_import.run_import)
+    except xprostore_api.XProStoreError as e:
+        log.error("auto import: could not fetch the catalogue: %s", e)
+        return
+    parts = [api_import.format_report(report, only_notable=True)]
+    sig = api_import.skipped_signature(report)
+    if sig != db.get_setting("import_last_skipped", ""):
+        # tell the owner about skipped services once, not on every pass
+        db.set_setting("import_last_skipped", sig)
+        parts.append(api_import.format_skipped(report))
+    text = "\n\n".join(p for p in parts if p)
+    if text:
+        await _notify_owner(admin_bot, "🤖 تحديث تلقائي من xprostore:\n\n" + text)
+
+
 async def _safe(name: str, coro):
     try:
         await coro
@@ -352,6 +378,7 @@ async def run_once(admin_bot: Bot, state: dict):
     await _safe("stock", sync_stock(admin_bot))
     await _safe("wallet", check_wallet(admin_bot, state))
     await _safe("orders", reconcile_pending_orders(admin_bot))
+    await _safe("import", sync_import(admin_bot))
     await _safe("catalog", check_catalog_changes(admin_bot))
 
 
