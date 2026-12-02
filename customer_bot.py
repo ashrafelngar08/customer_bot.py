@@ -400,10 +400,14 @@ async def dispatch_order_to_api(order_id, variant, email=None, link=None):
     """
     candidates = [c.strip() for c in str(variant["api_service_id"]).split(",") if c.strip()]
     custom_field_values = {}
+    # Imported services carry the exact key their custom field is declared with
+    # at xprostore (e.g. "A"); older hand-linked ones keep the original
+    # "email"/"link" keys.
+    field_key = (variant.get("api_field_key") or "").strip()
     if email:
-        custom_field_values["email"] = email
+        custom_field_values[field_key or "email"] = email
     if link:
-        custom_field_values["link"] = link
+        custom_field_values[field_key or "link"] = link
 
     last_error = None
     for candidate_id in candidates:
