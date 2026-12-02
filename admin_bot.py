@@ -10,6 +10,7 @@ from telegram.ext import (
 from telegram.error import TelegramError
 from deep_translator import GoogleTranslator
 
+import api_import
 import config
 import db
 import xprostore_api
@@ -140,6 +141,7 @@ def main_kb(role: str = ROLE_OWNER):
         [InlineKeyboardButton("👤 إدارة المشرفين", callback_data="admins:root")],
         [InlineKeyboardButton("💰 رصيد xprostore.store", callback_data="xprostore:wallet")],
         [InlineKeyboardButton("📋 كل خدمات xprostore (بالـ ID)", callback_data="xprostore:services:0")],
+        [InlineKeyboardButton("🤖 الاستيراد التلقائي للخدمات", callback_data="autoimp:menu")],
         [InlineKeyboardButton("🔍 فحص تغييرات الكتالوج الآن", callback_data="xprostore:catalogcheck")],
         [InlineKeyboardButton("🗑️ تصفير صورة الكتالوج", callback_data="xprostore:catalogreset")],
     ]
@@ -229,12 +231,22 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         svc_id = int(data.split(":")[2])
         s = db.get_service(svc_id)
         cat_id = s["category_id"]
+        if any(int(v.get("api_auto") or 0) in (1, 2) for v in db.list_variants(svc_id, include_hidden=True)):
+            api_import.detach_service(svc_id)
+            for v in db.list_variants(svc_id, include_hidden=True):
+                db.update_variant_field(v["id"], "api_auto", 2)
+                db.update_variant_field(v["id"], "hidden", 1)
+            db.update_service_field(svc_id, "hidden", 1)
+            await query.message.reply_text("🙈 المنتج ده مستورد تلقائي، فبدل المسح اتخفى واتفصل عن المزامنة (مش هيرجع تاني لوحده).")
+            await show_services_admin(query, cat_id)
+            return
         db.delete_service(svc_id)
         await show_services_admin(query, cat_id)
 
     elif data.startswith("svc:hide:"):
         svc_id = int(data.split(":")[2])
         s = db.get_service(svc_id)
+        api_import.detach_service(svc_id)  # hand edit -> stop auto-sync for this one
         db.update_service_field(svc_id, "hidden", 0 if s["hidden"] else 1)
         await show_product_admin(query, svc_id)
 
@@ -261,12 +273,22 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         variant_id = int(data.split(":")[2])
         v = db.get_variant(variant_id)
         svc_id = v["service_id"]
+        if int(v.get("api_auto") or 0) in (1, 2):
+            # imported from xprostore: a real delete would be re-imported on the next pass
+            # (and would break order history), so hide it and take it off auto-sync instead.
+            db.update_variant_field(variant_id, "api_auto", 2)
+            db.update_variant_field(variant_id, "hidden", 1)
+            db.update_service_field(svc_id, "hidden", 1)
+            await query.message.reply_text("🙈 الخدمة دي مستوردة تلقائي، فبدل المسح اتخفت واتفصلت عن المزامنة (مش هترجع تاني لوحدها).")
+            await show_product_admin(query, svc_id)
+            return
         db.delete_variant(variant_id)
         await show_product_admin(query, svc_id)
 
     elif data.startswith("var:hide:"):
         variant_id = int(data.split(":")[2])
         v = db.get_variant(variant_id)
+        api_import.detach_variant(variant_id)  # hand edit -> stop auto-sync for this one
         db.update_variant_field(variant_id, "hidden", 0 if v["hidden"] else 1)
         await show_variant_admin(query, variant_id)
 
@@ -381,6 +403,22 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("🚫 متاح لصاحب البوت بس.")
             return
         await show_api_services(query, int(data.split(":")[2]))
+
+    elif data.startswith("autoimp:"):
+        if role != ROLE_OWNER:
+            await query.message.reply_text("🚫 متاح لصاحب البوت بس.")
+            return
+        await handle_autoimp(query, context, data.split(":", 1)[1])
+
+    elif data.startswith("var:autotoggle:"):
+        if role != ROLE_OWNER:
+            await query.message.reply_text("🚫 متاح لصاحب البوت بس.")
+            return
+        variant_id = int(data.split(":")[2])
+        v = db.get_variant(variant_id)
+        if v and int(v.get("api_auto") or 0) in (1, 2):
+            db.update_variant_field(variant_id, "api_auto", 2 if int(v["api_auto"]) == 1 else 1)
+        await show_variant_admin(query, variant_id)
 
     elif data == "xprostore:catalogcheck":
         if role != ROLE_OWNER:
@@ -619,13 +657,136 @@ async def show_product_admin(query, service_id):
     await query.edit_message_text(header + "\n\nنسخ/مدد هذا المنتج:", reply_markup=InlineKeyboardMarkup(rows))
 
 
+AUTO_DETACHED_NOTE = "\n🔓 الخدمة دي كانت متزامنة تلقائي مع xprostore، وبما إنك عدّلتها بإيدك اتوقفت المزامنة عليها (ممكن ترجّعها من شاشة الخدمة)."
+
+
+async def send_long(message, text: str):
+    """reply_text that splits anything over Telegram's 4096-character limit."""
+    chunk = ""
+    for line in text.split("\n"):
+        if chunk and len(chunk) + len(line) + 1 > 3800:
+            await message.reply_text(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await message.reply_text(chunk)
+
+
+async def show_autoimp_menu(query):
+    st = await asyncio.to_thread(api_import.stats)
+    enabled, publishing = api_import.is_enabled(), api_import.is_publishing()
+    text = (
+        "🤖 الاستيراد التلقائي لخدمات xprostore\n\n"
+        f"• الحالة: {'✅ شغال' if enabled else '⏸️ متوقف'}\n"
+        f"• نسبة الربح: {api_import.get_markup():g}% فوق تكلفتك بالجنيه\n"
+        f"• النشر للعملاء: {'تلقائي (أي خدمة جديدة تظهر فورًا)' if publishing else 'يدوي (اللي بيتضاف بيفضل مخفي لحد ما تدوس نشر)'}\n"
+        f"• خدمات تلقائية: {st['auto']} (ظاهرة للعملاء: {st['auto_visible']})\n"
+        f"• خدمات فصلتها عن المزامنة: {st['detached']}\n\n"
+        "التعديل اليدوي على أي خدمة تلقائية (اسم/وصف/سعر/إخفاء) بيفصلها عن المزامنة لوحده."
+    )
+    rows = [
+        [InlineKeyboardButton("🧹 بدء من جديد (أرشفة القديم + استيراد)", callback_data="autoimp:fresh")],
+        [InlineKeyboardButton("🔄 استيراد/تحديث دلوقتي", callback_data="autoimp:run")],
+        [InlineKeyboardButton("🚀 نشر كل الخدمات المستوردة" + (" (شغال)" if publishing else ""), callback_data="autoimp:publish")],
+        [InlineKeyboardButton("💹 تغيير نسبة الربح", callback_data="autoimp:markup")],
+        [InlineKeyboardButton("⏸️ إيقاف الاستيراد التلقائي" if enabled else "▶️ تشغيل الاستيراد التلقائي",
+                              callback_data="autoimp:toggle")],
+        [InlineKeyboardButton("🔙 رجوع", callback_data="main")],
+    ]
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def handle_autoimp(query, context, action: str):
+    if action == "menu":
+        await show_autoimp_menu(query)
+
+    elif action == "toggle":
+        db.set_setting("import_enabled", "0" if api_import.is_enabled() else "1")
+        await show_autoimp_menu(query)
+
+    elif action == "markup":
+        context.user_data["awaiting"] = ("set_markup",)
+        await query.edit_message_text(
+            f"💹 نسبة الربح الحالية {api_import.get_markup():g}%.\n"
+            "ابعت النسبة الجديدة كرقم (مثلًا 30). هتتطبق على كل الخدمات التلقائية فورًا.")
+
+    elif action == "fresh":
+        try:
+            preview = await asyncio.to_thread(api_import.run_import, True)
+        except xprostore_api.XProStoreError as e:
+            await query.message.reply_text(f"⚠️ تعذر جلب خدمات xprostore: {e}")
+            return
+        old = await asyncio.to_thread(api_import.count_visible_old)
+        text = (
+            "🧹 بدء من جديد\n\n"
+            f"هيتخفوا (من غير مسح، وتقدر ترجعهم بإيدك): {old['categories']} صنف و{old['products']} منتج ظاهرين حاليًا.\n"
+            f"هيتضاف من xprostore: {len(preview['created'])} خدمة، "
+            f"وهيتخطى {len(preview['skipped'])} خدمة مش آمن تتضاف تلقائي.\n"
+            f"سعر البيع = تكلفتك + {api_import.get_markup():g}%.\n\n"
+            "الخدمات الجديدة هتتضاف مخفية لحد ما تراجعها وتدوس 🚀 نشر. تكمل؟"
+        )
+        rows = [[InlineKeyboardButton("✅ تأكيد", callback_data="autoimp:fresh_ok"),
+                 InlineKeyboardButton("❌ إلغاء", callback_data="autoimp:menu")]]
+        await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+    elif action == "fresh_ok":
+        await query.edit_message_text("⏳ بجهز كل حاجة من جديد، ثواني...")
+        try:
+            counts = await asyncio.to_thread(api_import.archive_everything)
+            db.set_setting("import_enabled", "1")
+            db.set_setting("auto_publish", "0")
+            report = await asyncio.to_thread(api_import.run_import)
+        except xprostore_api.XProStoreError as e:
+            await query.message.reply_text(f"⚠️ القديم اتخفى لكن الاستيراد فشل ({e}). دوس 🔄 استيراد دلوقتي بعد شوية.")
+            return
+        await send_long(query.message,
+                        f"✅ اتخفى القديم ({counts['categories']} صنف، {counts['products']} منتج، {counts['variants']} نسخة) "
+                        f"واتضاف {len(report['created'])} خدمة جديدة (مخفية لحد ما تنشر).\n\n"
+                        + api_import.format_report(report))
+        await query.message.reply_text("راجع الأسعار من 🗂️ إدارة الأصناف، ولما تبقى جاهز دوس 🚀 نشر.",
+                                       reply_markup=InlineKeyboardMarkup(
+                                           [[InlineKeyboardButton("🤖 قائمة الاستيراد", callback_data="autoimp:menu")]]))
+
+    elif action == "run":
+        await query.edit_message_text("⏳ بحدّث من xprostore...")
+        try:
+            report = await asyncio.to_thread(api_import.run_import)
+        except xprostore_api.XProStoreError as e:
+            await query.message.reply_text(f"⚠️ تعذر جلب خدمات xprostore: {e}")
+            return
+        await send_long(query.message, api_import.format_report(report) or "✅ كله متطابق، مفيش جديد.")
+        await query.message.reply_text("🤖", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🤖 قائمة الاستيراد", callback_data="autoimp:menu")]]))
+
+    elif action == "publish":
+        db.set_setting("auto_publish", "1")
+        db.set_setting("import_enabled", "1")
+        await query.edit_message_text("⏳ بنشر الخدمات...")
+        try:
+            report = await asyncio.to_thread(api_import.run_import)
+        except xprostore_api.XProStoreError as e:
+            await query.message.reply_text(f"⚠️ النشر التلقائي اتفعّل لكن تعذر جلب الخدمات ({e}). هيتنشروا في الدورة الجاية.")
+            return
+        await send_long(query.message, f"🚀 النشر شغال. ظهر للعملاء {len(report['unhidden'])} خدمة، "
+                                       "وأي خدمة جديدة من دلوقتي هتظهر لوحدها.")
+        await query.message.reply_text("🤖", reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🤖 قائمة الاستيراد", callback_data="autoimp:menu")]]))
+
+
 async def show_variant_admin(query, variant_id):
     v = db.get_variant(variant_id)
     s = db.get_service(v["service_id"])
     stock_label = "غير محدود" if v["stock"] < 0 else str(v["stock"])
     requires_label = "إيميل 📧" if v["requires_email"] else ("رابط 🔗" if v["requires_link"] else "لا شيء")
-    api_label = f"🤖 مربوطة بـ API (ID: {v['api_service_id']}) - تلقائي بالكامل" if v.get("api_service_id") \
-        else "🖐️ يدوية (مش مربوطة بـ API)"
+    auto_mode = int(v.get("api_auto") or 0)
+    if auto_mode == 1:
+        api_label = f"🤖 مربوطة بـ API (ID: {v['api_service_id']}) - تلقائي بالكامل (اسم/وصف/سعر/ظهور)"
+    elif auto_mode == 2:
+        api_label = f"🔒 مربوطة بـ API (ID: {v['api_service_id']}) - المزامنة التلقائية متوقفة، أنت اللي بتتحكم"
+    elif v.get("api_service_id"):
+        api_label = f"🤖 مربوطة بـ API (ID: {v['api_service_id']}) - تلقائي بالكامل"
+    else:
+        api_label = "🖐️ يدوية (مش مربوطة بـ API)"
     text = (
         f"📦 {s['name_ar']} — {v['name_ar']}\n{v['details_ar']}\n\n"
         f"💵 السعر: {v['price_egp']:.2f} EGP\n"
@@ -647,6 +808,10 @@ async def show_variant_admin(query, variant_id):
          if v.get("api_service_id") else
          [InlineKeyboardButton("🔗 ربط API", callback_data=f"var:linkapi:{variant_id}")]),
     ]
+    if auto_mode in (1, 2):
+        rows.append([InlineKeyboardButton(
+            "🔓 إيقاف المزامنة التلقائية" if auto_mode == 1 else "🔁 تفعيل المزامنة التلقائية",
+            callback_data=f"var:autotoggle:{variant_id}")])
     if v.get("api_service_id"):
         rows.append([InlineKeyboardButton("🔄 مزامنة المخزون الآن", callback_data=f"var:syncnow:{variant_id}")])
     rows.append([InlineKeyboardButton("🔙 رجوع", callback_data=f"svc:view:{v['service_id']}")])
@@ -915,254 +1080,4 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ صيغة غلط، حاول تاني بالشكل: عربي | English | إيموجي")
             return
         name_ar, name_en = parts[0], parts[1]
-        emoji = parts[2] if len(parts) > 2 else ""
-        context.user_data["awaiting"] = ("add_category_icon", name_ar, name_en, emoji)
-        await update.message.reply_text(ICON_PROMPT)
-
-    elif kind == "add_category_icon":
-        name_ar, name_en, emoji = awaiting[1], awaiting[2], awaiting[3]
-        context.user_data.pop("awaiting", None)
-        icon_id = None if text in ("تخطي", "skip", "Skip") else extract_custom_emoji_id(update.message)
-        if icon_id is None and text not in ("تخطي", "skip", "Skip"):
-            await update.message.reply_text(
-                "⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\"."
-            )
-            context.user_data["awaiting"] = ("add_category_icon", name_ar, name_en, emoji)
-            return
-        db.add_category(name_ar, name_en, emoji, icon_custom_emoji_id=icon_id)
-        await update.message.reply_text(f"✅ تم إضافة الصنف: {name_ar}")
-
-    elif kind == "edit_category_name":
-        cat_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        parts = [p.strip() for p in text.split("|")]
-        if len(parts) < 2:
-            await update.message.reply_text("⚠️ صيغة غلط، حاول تاني بالشكل: عربي | English | إيموجي (اختياري)")
-            return
-        name_ar, name_en = parts[0], parts[1]
-        db.update_category_field(cat_id, "name_ar", name_ar)
-        db.update_category_field(cat_id, "name_en", name_en)
-        if len(parts) > 2 and parts[2]:
-            db.update_category_field(cat_id, "emoji", parts[2])
-        await update.message.reply_text(f"✅ تم تحديث اسم الصنف إلى: {name_ar}")
-
-    elif kind == "add_service_name":
-        cat_id = awaiting[1]
-        name_ar = text
-        context.user_data["awaiting"] = ("add_service_icon", cat_id, name_ar)
-        await update.message.reply_text(ICON_PROMPT)
-
-    elif kind == "add_service_icon":
-        cat_id, name_ar = awaiting[1], awaiting[2]
-        context.user_data.pop("awaiting", None)
-        icon_id = None if text in ("تخطي", "skip", "Skip") else extract_custom_emoji_id(update.message)
-        if icon_id is None and text not in ("تخطي", "skip", "Skip"):
-            await update.message.reply_text(
-                "⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\"."
-            )
-            context.user_data["awaiting"] = ("add_service_icon", cat_id, name_ar)
-            return
-        name_en = translate_to_english(name_ar)
-        db.add_service(cat_id, name_ar, name_en, icon_custom_emoji_id=icon_id)
-        await update.message.reply_text(
-            f"✅ تم إضافة المنتج: {name_ar}\nدلوقتي ضيفله نسخة/مدة واحدة على الأقل من زر ➕ إضافة نسخة/مدة عشان يبقى قابل للشراء."
-        )
-
-    elif kind == "edit_category_icon":
-        cat_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        if text in ("تخطي", "skip", "Skip"):
-            db.update_category_field(cat_id, "icon_custom_emoji_id", None)
-            await update.message.reply_text("✅ تم إلغاء الأيقونة.")
-            return
-        icon_id = extract_custom_emoji_id(update.message)
-        if icon_id is None:
-            await update.message.reply_text("⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\".")
-            context.user_data["awaiting"] = ("edit_category_icon", cat_id)
-            return
-        db.update_category_field(cat_id, "icon_custom_emoji_id", icon_id)
-        await update.message.reply_text("✅ تم تحديث أيقونة الصنف.")
-
-    elif kind == "edit_service_icon":
-        svc_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        if text in ("تخطي", "skip", "Skip"):
-            db.update_service_field(svc_id, "icon_custom_emoji_id", None)
-            await update.message.reply_text("✅ تم إلغاء الأيقونة.")
-            return
-        icon_id = extract_custom_emoji_id(update.message)
-        if icon_id is None:
-            await update.message.reply_text("⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\".")
-            context.user_data["awaiting"] = ("edit_service_icon", svc_id)
-            return
-        db.update_service_field(svc_id, "icon_custom_emoji_id", icon_id)
-        await update.message.reply_text("✅ تم تحديث أيقونة المنتج.")
-
-    elif kind == "add_variant_name":
-        svc_id = awaiting[1]
-        name_ar = text
-        context.user_data["awaiting"] = ("add_variant_details", svc_id, name_ar)
-        await update.message.reply_text("أرسل تفاصيل هذه النسخة بالعربي:")
-
-    elif kind == "add_variant_details":
-        svc_id, name_ar = awaiting[1], awaiting[2]
-        details_ar = text
-        context.user_data["awaiting"] = ("add_variant_price", svc_id, name_ar, details_ar)
-        await update.message.reply_text("أرسل السعر بالجنيه:")
-
-    elif kind == "add_variant_price":
-        svc_id, name_ar, details_ar = awaiting[1], awaiting[2], awaiting[3]
-        try:
-            price = float(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح للسعر.")
-            return
-        context.user_data["awaiting"] = ("add_variant_stock", svc_id, name_ar, details_ar, price)
-        await update.message.reply_text("أرسل الكمية (اكتب -1 لغير محدود):")
-
-    elif kind == "add_variant_stock":
-        svc_id, name_ar, details_ar, price = awaiting[1], awaiting[2], awaiting[3], awaiting[4]
-        try:
-            stock = int(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح للكمية.")
-            return
-        context.user_data["awaiting"] = ("add_variant_requires", svc_id, name_ar, details_ar, price, stock)
-        await update.message.reply_text(REQUIRES_PROMPT)
-
-    elif kind == "add_variant_requires":
-        svc_id, name_ar, details_ar, price, stock = (
-            awaiting[1], awaiting[2], awaiting[3], awaiting[4], awaiting[5]
-        )
-        context.user_data.pop("awaiting", None)
-        requires_email, requires_link = parse_requires_choice(text)
-        name_en = translate_to_english(name_ar)
-        details_en = translate_to_english(details_ar)
-        db.add_variant(svc_id, name_ar, name_en, details_ar, details_en, price, stock, requires_email, requires_link)
-        await update.message.reply_text(f"✅ تم إضافة النسخة: {name_ar}")
-
-    elif kind == "edit_variant_requires":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        requires_email, requires_link = parse_requires_choice(text)
-        db.update_variant_field(variant_id, "requires_email", requires_email)
-        db.update_variant_field(variant_id, "requires_link", requires_link)
-        await update.message.reply_text("✅ تم تحديث المطلوب من العميل بعد الشراء.")
-
-    elif kind == "edit_variant_price":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        try:
-            price = float(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح.")
-            return
-        db.update_variant_field(variant_id, "price_egp", price)
-        await update.message.reply_text(f"✅ تم تحديث السعر إلى {price:.2f} EGP")
-
-    elif kind == "link_variant_api":
-        variant_id = awaiting[1]
-        if role != ROLE_OWNER:
-            context.user_data.pop("awaiting", None)
-            await update.message.reply_text("🚫 ربط API متاح لصاحب البوت بس.")
-            return
-        if text in ("الغاء", "إلغاء", "cancel"):
-            context.user_data.pop("awaiting", None)
-            db.update_variant_field(variant_id, "api_service_id", None)
-            await update.message.reply_text("✅ تم فك الربط، النسخة رجعت يدوية.")
-            return
-        cleaned = text.replace(" ", "")
-        parts = cleaned.split(",")
-        if parts and all(p.isdigit() for p in parts):
-            context.user_data.pop("awaiting", None)
-            db.update_variant_field(variant_id, "api_service_id", cleaned)
-            label = " ثم ".join(parts)
-            await update.message.reply_text(
-                f"✅ تم ربط النسخة بخدمة API رقم {label}. الطلبات هتتنفذ تلقائيًا والكمية هتتحدث لوحدها.\n"
-                + ("لو الأول فشل، هيجرب الباقي بالترتيب تلقائيًا." if len(parts) > 1 else "")
-            )
-            return
-        # Not a number and not "الغاء" -> treat as a name search to help find the ID.
-        try:
-            services = xprostore_api.list_services()
-        except xprostore_api.XProStoreError as e:
-            await update.message.reply_text(f"⚠️ تعذر البحث في قائمة API: {e}\nابعت رقم الـ ID مباشرة لو عارفه.")
-            return
-        needle = text.strip().lower()
-        matches = [s for s in services
-                   if needle in (str(s.get("name_ar", "")) + " " + str(s.get("name_en", "")) + " "
-                                 + str(s.get("name", ""))).lower()][:8]
-        if not matches:
-            await update.message.reply_text("مفيش نتائج بالاسم ده. ابعت رقم الـ ID مباشرة، أو جرب كلمة تانية.")
-            return
-        lines = ["أقرب نتائج لقيتها:"]
-        for s in matches:
-            sid = s.get("id") or s.get("service_id")
-            sname = s.get("name_ar") or s.get("name_en") or s.get("name") or "؟"
-            sprice = f"{s.get('original_price_amount') or s.get('price_amount') or '؟'} " \
-                     f"{s.get('original_price_currency_code') or s.get('price_currency_code') or ''}".strip()
-            lines.append(f"• ID {sid} — {sname} — {sprice}")
-        lines.append("\nابعتلي رقم الـ ID اللي تحب تربطها بيه، أو \"الغاء\" لو غيرت رأيك.")
-        await update.message.reply_text("\n".join(lines))
-        # stays in the same awaiting state so the admin's next message (the ID) is handled above
-
-    elif kind == "edit_service_name":
-        svc_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        name_ar = text
-        name_en = translate_to_english(name_ar)
-        db.update_service_field(svc_id, "name_ar", name_ar)
-        db.update_service_field(svc_id, "name_en", name_en)
-        await update.message.reply_text(f"✅ تم تحديث اسم المنتج إلى: {name_ar}")
-
-    elif kind == "edit_variant_name":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        name_ar = text
-        name_en = translate_to_english(name_ar)
-        db.update_variant_field(variant_id, "name_ar", name_ar)
-        db.update_variant_field(variant_id, "name_en", name_en)
-        await update.message.reply_text(f"✅ تم تحديث اسم النسخة إلى: {name_ar}")
-
-    elif kind == "edit_variant_details":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        details_ar = text
-        details_en = translate_to_english(details_ar)
-        db.update_variant_field(variant_id, "details_ar", details_ar)
-        db.update_variant_field(variant_id, "details_en", details_en)
-        await update.message.reply_text("✅ تم تحديث وصف النسخة.")
-
-    elif kind == "add_balance":
-        user_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        try:
-            amount = float(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح.")
-            return
-        db.adjust_balance(user_id, amount)
-        u = db.get_user_by_id(user_id)
-        await update.message.reply_text(f"✅ تم تحديث الرصيد. الرصيد الحالي: {u['balance']:.2f} EGP")
-        try:
-            note = (f"💰 تم تحديث رصيدك بمبلغ {amount:+.2f} جنيه من الإدارة. رصيدك الحالي: {u['balance']:.2f} جنيه"
-                    if u["lang"] == "ar" else
-                    f"💰 Your balance was adjusted by {amount:+.2f} EGP by the admin. Balance: {u['balance']:.2f} EGP")
-            await customer_bot().send_message(u["telegram_id"], note)
-        except TelegramError:
-            pass
-
-
-def build_app():
-    db.init_db()
-    app = ApplicationBuilder().token(config.ADMIN_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    return app
-
-
-if __name__ == "__main__":
-    application = build_app()
-    log.info("Admin bot starting...")
-    application.run_polling()
+        emo
