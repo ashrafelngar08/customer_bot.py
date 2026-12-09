@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from datetime import datetime
 
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton, Bot
@@ -937,6 +938,100 @@ def customer_bot() -> Bot:
     return Bot(token=config.CUSTOMER_BOT_TOKEN)
 
 
+# ---------------- Quick customer commands (owner only) ----------------
+# add <@username | id> <amount>   e.g.  add @ahmed 50   |   add 7163990282 -20
+# ban <@username | id>            e.g.  ban @ahmed
+# unban <@username | id>
+# Works typed plainly ("add @ahmed 50") or with a slash ("/add @ahmed 50").
+# While the bot is waiting for some other input, use the slash form.
+QUICK_RE = re.compile(r"^\s*/?(add|ban|unban)(?:@\w+)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+QUICK_USAGE = (
+    "الاختصارات (لصاحب البوت):\n"
+    "• add @يوزر 50  ← إضافة رصيد\n"
+    "• add 7163990282 -20  ← خصم رصيد (ID أو يوزر)\n"
+    "• ban @يوزر  ← حظر\n"
+    "• unban @يوزر  ← فك الحظر"
+)
+MAX_QUICK_AMOUNT = 100000
+
+
+def parse_amount(raw: str):
+    cleaned = raw.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫", "0123456789.")).strip()
+    cleaned = cleaned.replace("−", "-").replace("–", "-").replace("،", ".").replace(",", ".").replace("+", "")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _looks_like_user(token: str) -> bool:
+    return token.startswith("@") or any(ch.isalpha() for ch in token)
+
+
+async def quick_user_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    role = context.user_data.get("role") or get_role(update.effective_user.id)
+    msg = update.message
+    if role != ROLE_OWNER:
+        await msg.reply_text("🚫 الاختصارات دي لصاحب البوت بس.")
+        return
+    m = QUICK_RE.match(msg.text or "")
+    if not m:
+        await msg.reply_text(QUICK_USAGE)
+        return
+    cmd, rest = m.group(1).lower(), (m.group(2) or "").split()
+
+    if cmd in ("ban", "unban"):
+        if len(rest) != 1:
+            await msg.reply_text(QUICK_USAGE)
+            return
+        u = db.find_user(rest[0])
+        if not u:
+            await msg.reply_text(f"⚠️ مفيش عميل بـ {rest[0]}. (لازم يكون استخدم بوت العملاء قبل كده.)")
+            return
+        if u["telegram_id"] == config.ADMIN_ID:
+            await msg.reply_text("⚠️ ده حساب صاحب البوت، مينفعش يتحظر.")
+            return
+        db.set_ban(u["telegram_id"], cmd == "ban")
+        await msg.reply_text(
+            f"{'🚫 اتحظر' if cmd == 'ban' else '✅ اتفك حظر'} العميل {u['telegram_id']} (@{u['username']})")
+        return
+
+    # add
+    if len(rest) != 2:
+        await msg.reply_text(QUICK_USAGE)
+        return
+    target, amount_raw = rest
+    if not _looks_like_user(target) and _looks_like_user(amount_raw):
+        target, amount_raw = amount_raw, target  # "add 50 @user" also works
+    amount = parse_amount(amount_raw)
+    if amount is None or amount == 0:
+        await msg.reply_text("⚠️ المبلغ لازم يكون رقم غير صفر، مثال: add @يوزر 50 أو add @يوزر -20")
+        return
+    if abs(amount) > MAX_QUICK_AMOUNT:
+        await msg.reply_text(f"⚠️ المبلغ كبير ({amount:.0f}). الحد الأقصى بالاختصار {MAX_QUICK_AMOUNT}. راجع الأصفار.")
+        return
+    u = db.find_user(target)
+    if not u:
+        await msg.reply_text(f"⚠️ مفيش عميل بـ {target}. (لازم يكون استخدم بوت العملاء قبل كده.)")
+        return
+    if amount < 0 and u["balance"] + amount < 0:
+        await msg.reply_text(f"⚠️ رصيد العميل {u['balance']:.2f} EGP أقل من المبلغ المطلوب خصمه ({-amount:.2f}). مفيش حاجة اتغيرت.")
+        return
+    db.adjust_balance(u["id"], amount)
+    u = db.get_user_by_id(u["id"])
+    await msg.reply_text(
+        f"✅ {'تمت إضافة' if amount > 0 else 'تم خصم'} {abs(amount):.2f} EGP "
+        f"{'إلى' if amount > 0 else 'من'} العميل {u['telegram_id']} (@{u['username']})\n"
+        f"💰 الرصيد الحالي: {u['balance']:.2f} EGP")
+    try:
+        note = (f"💰 تم تحديث رصيدك بمبلغ {amount:+.2f} جنيه من الإدارة. رصيدك الحالي: {u['balance']:.2f} جنيه"
+                if u["lang"] == "ar" else
+                f"💰 Your balance was adjusted by {amount:+.2f} EGP by the admin. Balance: {u['balance']:.2f} EGP")
+        await customer_bot().send_message(u["telegram_id"], note)
+    except TelegramError:
+        pass
+
+
 async def deliver_notify_customer(context, order_id, note=None):
     order = db.get_order(order_id)
     user = db.get_user_by_id(order["user_id"])
@@ -977,407 +1072,4 @@ async def topup_notify_customer(context, topup, approved: bool):
                 else "❌ Unfortunately your top-up request was rejected. Contact support if needed.")
     try:
         await customer_bot().send_message(user["telegram_id"], text)
-    except TelegramError as e:
-        log.error("Failed notifying customer of topup result: %s", e)
-
-
-# ---------------- Free-text admin inputs ----------------
-
-@only_admin
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    awaiting = context.user_data.get("awaiting")
-    if not awaiting:
-        await update.message.reply_text("استخدم /start لفتح لوحة التحكم.")
-        return
-    kind = awaiting[0]
-    text = update.message.text.strip()
-
-    role = context.user_data.get("role") or get_role(update.effective_user.id)
-    if kind != "add_subadmin_id" and not require_permission(role, "awaiting", kind):
-        context.user_data.pop("awaiting", None)
-        await update.message.reply_text("🚫 مفيش صلاحية لده.")
-        return
-    if kind == "add_subadmin_id" and role != ROLE_OWNER:
-        context.user_data.pop("awaiting", None)
-        await update.message.reply_text("🚫 مفيش صلاحية لده.")
-        return
-
-    NAME_KINDS = {"add_category", "edit_category_name", "add_service_name", "edit_service_name", "add_variant_name", "edit_variant_name"}
-    is_forwarded = update.message.forward_origin is not None
-    if kind in NAME_KINDS and not is_forwarded and any(
-        e.type == "custom_emoji" for e in (update.message.entities or [])
-    ):
-        await update.message.reply_text(
-            "⚠️ الإيموجي ده إيموجي مميز (بريميوم) من تليجرام - لو كتبته/لصقته مباشرة بيتحفظ بشكل مختلف عن اللي شايفه. "
-            "الحل: افتح أي رسالة فيها نفس الإيموجي واعمل تحويل (Forward) للرسالة دي للبوت بدل ما تكتبه بنفسك، "
-            "وهيتحفظ صح. أو ابعت اسم بإيموجي عادي من لوحة الإيموجي الأساسية."
-        )
-        return
-
-    if kind == "add_subadmin_id":
-        context.user_data.pop("awaiting", None)
-        try:
-            new_admin_id = int(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم Telegram ID صحيح.")
-            return
-        if new_admin_id == config.ADMIN_ID:
-            await update.message.reply_text("⚠️ ده الآي دي بتاعك أنت، وأنت أونر أصلاً بكل الصلاحيات.")
-            return
-        db.add_admin(new_admin_id, role=ROLE_SERVICES, added_by=update.effective_user.id)
-        await update.message.reply_text(
-            f"✅ تم إضافة {new_admin_id} كمشرف بصلاحية (إدارة الخدمات فقط: إضافة/تعديل/حذف الأصناف والمنتجات والنسخ).\n"
-            "المشرف الجديد يقدر يفتح البوت بـ /start دلوقتي."
-        )
-        try:
-            await context.bot.send_message(
-                new_admin_id,
-                "🎉 تم إضافتك كمشرف في بوت الإدارة بصلاحية (إدارة الخدمات).\nابعت /start عشان تبدأ."
-            )
-        except TelegramError:
-            pass
-
-    elif kind == "msg_one_id":
-        context.user_data["awaiting"] = ("msg_one_text", int(text))
-        await update.message.reply_text("أرسل نص الرسالة:")
-
-    elif kind == "msg_one_text":
-        target_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        try:
-            await customer_bot().send_message(target_id, text)
-            await update.message.reply_text("✅ تم الإرسال.")
-        except TelegramError as e:
-            await update.message.reply_text(f"⚠️ فشل الإرسال: {e}")
-
-    elif kind == "msg_order_text":
-        order_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        order = db.get_order(order_id)
-        if not order:
-            await update.message.reply_text("⚠️ الطلب غير موجود.")
-            return
-        user = db.get_user_by_id(order["user_id"])
-        try:
-            await customer_bot().send_message(user["telegram_id"], f"✉️ بخصوص طلبك #{order_id}:\n\n{text}")
-            await update.message.reply_text("✅ تم إرسال الرسالة للعميل.")
-        except TelegramError as e:
-            await update.message.reply_text(f"⚠️ فشل الإرسال: {e}")
-
-    elif kind == "deliver_note":
-        order_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        note = None if text.strip() in ("تخطي", "skip", "Skip") else text.strip()
-        db.set_order_status(order_id, "delivered")
-        await deliver_notify_customer(context, order_id, note=note)
-        await update.message.reply_text(f"✅ تم تعليم الطلب #{order_id} كـ (تم التسليم) وتم إشعار العميل.")
-
-    elif kind == "refund_note":
-        order_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        note = None if text.strip() in ("تخطي", "skip", "Skip") else text.strip()
-        order = db.refund_order(order_id)
-        if order:
-            await refund_notify_customer(context, order, note=note)
-            await update.message.reply_text(f"♻️ تم إلغاء الطلب #{order_id} واسترجاع المبلغ للعميل.")
-        else:
-            await update.message.reply_text("⚠️ الطلب غير موجود أو تم استرجاعه بالفعل.")
-
-    elif kind == "msg_all":
-        context.user_data.pop("awaiting", None)
-        ids = db.all_active_telegram_ids()
-        sent, failed = 0, 0
-        bot = customer_bot()
-        for tid in ids:
-            try:
-                await bot.send_message(tid, text)
-                sent += 1
-            except TelegramError:
-                failed += 1
-        await update.message.reply_text(f"✅ تم الإرسال لـ {sent} عميل. فشل: {failed}")
-
-    elif kind == "add_category":
-        parts = [p.strip() for p in text.split("|")]
-        if len(parts) < 2:
-            await update.message.reply_text("⚠️ صيغة غلط، حاول تاني بالشكل: عربي | English | إيموجي")
-            return
-        name_ar, name_en = parts[0], parts[1]
-        emoji = parts[2] if len(parts) > 2 else ""
-        context.user_data["awaiting"] = ("add_category_icon", name_ar, name_en, emoji)
-        await update.message.reply_text(ICON_PROMPT)
-
-    elif kind == "add_category_icon":
-        name_ar, name_en, emoji = awaiting[1], awaiting[2], awaiting[3]
-        context.user_data.pop("awaiting", None)
-        icon_id = None if text in ("تخطي", "skip", "Skip") else extract_custom_emoji_id(update.message)
-        if icon_id is None and text not in ("تخطي", "skip", "Skip"):
-            await update.message.reply_text(
-                "⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\"."
-            )
-            context.user_data["awaiting"] = ("add_category_icon", name_ar, name_en, emoji)
-            return
-        db.add_category(name_ar, name_en, emoji, icon_custom_emoji_id=icon_id)
-        await update.message.reply_text(f"✅ تم إضافة الصنف: {name_ar}")
-
-    elif kind == "edit_category_name":
-        cat_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        parts = [p.strip() for p in text.split("|")]
-        if len(parts) < 2:
-            await update.message.reply_text("⚠️ صيغة غلط، حاول تاني بالشكل: عربي | English | إيموجي (اختياري)")
-            return
-        name_ar, name_en = parts[0], parts[1]
-        db.update_category_field(cat_id, "name_ar", name_ar)
-        db.update_category_field(cat_id, "name_en", name_en)
-        if len(parts) > 2 and parts[2]:
-            db.update_category_field(cat_id, "emoji", parts[2])
-        await update.message.reply_text(f"✅ تم تحديث اسم الصنف إلى: {name_ar}")
-
-    elif kind == "add_service_name":
-        cat_id = awaiting[1]
-        name_ar = text
-        context.user_data["awaiting"] = ("add_service_icon", cat_id, name_ar)
-        await update.message.reply_text(ICON_PROMPT)
-
-    elif kind == "add_service_icon":
-        cat_id, name_ar = awaiting[1], awaiting[2]
-        context.user_data.pop("awaiting", None)
-        icon_id = None if text in ("تخطي", "skip", "Skip") else extract_custom_emoji_id(update.message)
-        if icon_id is None and text not in ("تخطي", "skip", "Skip"):
-            await update.message.reply_text(
-                "⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\"."
-            )
-            context.user_data["awaiting"] = ("add_service_icon", cat_id, name_ar)
-            return
-        name_en = translate_to_english(name_ar)
-        db.add_service(cat_id, name_ar, name_en, icon_custom_emoji_id=icon_id)
-        await update.message.reply_text(
-            f"✅ تم إضافة المنتج: {name_ar}\nدلوقتي ضيفله نسخة/مدة واحدة على الأقل من زر ➕ إضافة نسخة/مدة عشان يبقى قابل للشراء."
-        )
-
-    elif kind == "edit_category_icon":
-        cat_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        if text in ("تخطي", "skip", "Skip"):
-            db.update_category_field(cat_id, "icon_custom_emoji_id", None)
-            await update.message.reply_text("✅ تم إلغاء الأيقونة.")
-            return
-        icon_id = extract_custom_emoji_id(update.message)
-        if icon_id is None:
-            await update.message.reply_text("⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\".")
-            context.user_data["awaiting"] = ("edit_category_icon", cat_id)
-            return
-        db.update_category_field(cat_id, "icon_custom_emoji_id", icon_id)
-        await update.message.reply_text("✅ تم تحديث أيقونة الصنف.")
-
-    elif kind == "edit_service_icon":
-        svc_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        if text in ("تخطي", "skip", "Skip"):
-            db.update_service_field(svc_id, "icon_custom_emoji_id", None)
-            await update.message.reply_text("✅ تم إلغاء الأيقونة.")
-            return
-        icon_id = extract_custom_emoji_id(update.message)
-        if icon_id is None:
-            await update.message.reply_text("⚠️ مش شايف إيموجي مميز في الرسالة دي. جرب تاني أو ابعت \"تخطي\".")
-            context.user_data["awaiting"] = ("edit_service_icon", svc_id)
-            return
-        db.update_service_field(svc_id, "icon_custom_emoji_id", icon_id)
-        await update.message.reply_text("✅ تم تحديث أيقونة المنتج.")
-
-    elif kind == "add_variant_name":
-        svc_id = awaiting[1]
-        name_ar = text
-        context.user_data["awaiting"] = ("add_variant_details", svc_id, name_ar)
-        await update.message.reply_text("أرسل تفاصيل هذه النسخة بالعربي:")
-
-    elif kind == "add_variant_details":
-        svc_id, name_ar = awaiting[1], awaiting[2]
-        details_ar = text
-        context.user_data["awaiting"] = ("add_variant_price", svc_id, name_ar, details_ar)
-        await update.message.reply_text("أرسل السعر بالجنيه:")
-
-    elif kind == "add_variant_price":
-        svc_id, name_ar, details_ar = awaiting[1], awaiting[2], awaiting[3]
-        try:
-            price = float(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح للسعر.")
-            return
-        context.user_data["awaiting"] = ("add_variant_stock", svc_id, name_ar, details_ar, price)
-        await update.message.reply_text("أرسل الكمية (اكتب -1 لغير محدود):")
-
-    elif kind == "add_variant_stock":
-        svc_id, name_ar, details_ar, price = awaiting[1], awaiting[2], awaiting[3], awaiting[4]
-        try:
-            stock = int(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح للكمية.")
-            return
-        context.user_data["awaiting"] = ("add_variant_requires", svc_id, name_ar, details_ar, price, stock)
-        await update.message.reply_text(REQUIRES_PROMPT)
-
-    elif kind == "add_variant_requires":
-        svc_id, name_ar, details_ar, price, stock = (
-            awaiting[1], awaiting[2], awaiting[3], awaiting[4], awaiting[5]
-        )
-        context.user_data.pop("awaiting", None)
-        requires_email, requires_link = parse_requires_choice(text)
-        name_en = translate_to_english(name_ar)
-        details_en = translate_to_english(details_ar)
-        db.add_variant(svc_id, name_ar, name_en, details_ar, details_en, price, stock, requires_email, requires_link)
-        await update.message.reply_text(f"✅ تم إضافة النسخة: {name_ar}")
-
-    elif kind == "edit_variant_requires":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        requires_email, requires_link = parse_requires_choice(text)
-        api_import.detach_variant(variant_id)
-        db.update_variant_field(variant_id, "requires_email", requires_email)
-        db.update_variant_field(variant_id, "requires_link", requires_link)
-        await update.message.reply_text("✅ تم تحديث المطلوب من العميل بعد الشراء.")
-
-    elif kind == "edit_variant_price":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        try:
-            price = float(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح.")
-            return
-        was_auto = api_import.detach_variant(variant_id)
-        db.update_variant_field(variant_id, "price_egp", price)
-        await update.message.reply_text(f"✅ تم تحديث السعر إلى {price:.2f} EGP"
-                                        + (AUTO_DETACHED_NOTE if was_auto else ""))
-
-    elif kind == "link_variant_api":
-        variant_id = awaiting[1]
-        if role != ROLE_OWNER:
-            context.user_data.pop("awaiting", None)
-            await update.message.reply_text("🚫 ربط API متاح لصاحب البوت بس.")
-            return
-        if text in ("الغاء", "إلغاء", "cancel"):
-            context.user_data.pop("awaiting", None)
-            db.update_variant_field(variant_id, "api_service_id", None)
-            await update.message.reply_text("✅ تم فك الربط، النسخة رجعت يدوية.")
-            return
-        cleaned = text.replace(" ", "")
-        parts = cleaned.split(",")
-        if parts and all(p.isdigit() for p in parts):
-            context.user_data.pop("awaiting", None)
-            db.update_variant_field(variant_id, "api_service_id", cleaned)
-            label = " ثم ".join(parts)
-            await update.message.reply_text(
-                f"✅ تم ربط النسخة بخدمة API رقم {label}. الطلبات هتتنفذ تلقائيًا والكمية هتتحدث لوحدها.\n"
-                + ("لو الأول فشل، هيجرب الباقي بالترتيب تلقائيًا." if len(parts) > 1 else "")
-            )
-            return
-        # Not a number and not "الغاء" -> treat as a name search to help find the ID.
-        try:
-            services = xprostore_api.list_services()
-        except xprostore_api.XProStoreError as e:
-            await update.message.reply_text(f"⚠️ تعذر البحث في قائمة API: {e}\nابعت رقم الـ ID مباشرة لو عارفه.")
-            return
-        needle = text.strip().lower()
-        matches = [s for s in services
-                   if needle in (str(s.get("name_ar", "")) + " " + str(s.get("name_en", "")) + " "
-                                 + str(s.get("name", ""))).lower()][:8]
-        if not matches:
-            await update.message.reply_text("مفيش نتائج بالاسم ده. ابعت رقم الـ ID مباشرة، أو جرب كلمة تانية.")
-            return
-        lines = ["أقرب نتائج لقيتها:"]
-        for s in matches:
-            sid = s.get("id") or s.get("service_id")
-            sname = s.get("name_ar") or s.get("name_en") or s.get("name") or "؟"
-            sprice = f"{s.get('original_price_amount') or s.get('price_amount') or '؟'} " \
-                     f"{s.get('original_price_currency_code') or s.get('price_currency_code') or ''}".strip()
-            lines.append(f"• ID {sid} — {sname} — {sprice}")
-        lines.append("\nابعتلي رقم الـ ID اللي تحب تربطها بيه، أو \"الغاء\" لو غيرت رأيك.")
-        await update.message.reply_text("\n".join(lines))
-        # stays in the same awaiting state so the admin's next message (the ID) is handled above
-
-    elif kind == "set_markup":
-        context.user_data.pop("awaiting", None)
-        cleaned = text.replace("%", "").replace("٪", "").replace("،", ".").replace(",", ".").strip()
-        cleaned = cleaned.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-        try:
-            markup = float(cleaned)
-        except ValueError:
-            await update.message.reply_text("⚠️ ابعت رقم بس، زي 30")
-            return
-        if not 0 <= markup <= 500:
-            await update.message.reply_text("⚠️ النسبة لازم تكون بين 0 و 500.")
-            return
-        db.set_setting("markup_percent", f"{markup:g}")
-        await update.message.reply_text(f"✅ نسبة الربح بقت {markup:g}%. بعيد حساب أسعار كل الخدمات التلقائية...")
-        try:
-            report = await asyncio.to_thread(api_import.run_import)
-        except xprostore_api.XProStoreError as e:
-            await update.message.reply_text(f"⚠️ النسبة اتحفظت لكن تعذر جلب الخدمات دلوقتي ({e}). هتتطبق في الدورة الجاية.")
-            return
-        await send_long(update.message, f"✅ اتحدثت الأسعار ({len(report['price_changes'])} خدمة).\n\n"
-                        + (api_import.format_report(report) or ""))
-
-    elif kind == "edit_service_name":
-        svc_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        name_ar = text
-        name_en = translate_to_english(name_ar)
-        was_auto = api_import.detach_service(svc_id)
-        db.update_service_field(svc_id, "name_ar", name_ar)
-        db.update_service_field(svc_id, "name_en", name_en)
-        await update.message.reply_text(f"✅ تم تحديث اسم المنتج إلى: {name_ar}" + (AUTO_DETACHED_NOTE if was_auto else ""))
-
-    elif kind == "edit_variant_name":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        name_ar = text
-        name_en = translate_to_english(name_ar)
-        was_auto = api_import.detach_variant(variant_id)
-        db.update_variant_field(variant_id, "name_ar", name_ar)
-        db.update_variant_field(variant_id, "name_en", name_en)
-        await update.message.reply_text(f"✅ تم تحديث اسم النسخة إلى: {name_ar}" + (AUTO_DETACHED_NOTE if was_auto else ""))
-
-    elif kind == "edit_variant_details":
-        variant_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        details_ar = text
-        details_en = translate_to_english(details_ar)
-        was_auto = api_import.detach_variant(variant_id)
-        db.update_variant_field(variant_id, "details_ar", details_ar)
-        db.update_variant_field(variant_id, "details_en", details_en)
-        await update.message.reply_text("✅ تم تحديث وصف النسخة." + (AUTO_DETACHED_NOTE if was_auto else ""))
-
-    elif kind == "add_balance":
-        user_id = awaiting[1]
-        context.user_data.pop("awaiting", None)
-        try:
-            amount = float(text)
-        except ValueError:
-            await update.message.reply_text("⚠️ من فضلك أرسل رقم صحيح.")
-            return
-        db.adjust_balance(user_id, amount)
-        u = db.get_user_by_id(user_id)
-        await update.message.reply_text(f"✅ تم تحديث الرصيد. الرصيد الحالي: {u['balance']:.2f} EGP")
-        try:
-            note = (f"💰 تم تحديث رصيدك بمبلغ {amount:+.2f} جنيه من الإدارة. رصيدك الحالي: {u['balance']:.2f} جنيه"
-                    if u["lang"] == "ar" else
-                    f"💰 Your balance was adjusted by {amount:+.2f} EGP by the admin. Balance: {u['balance']:.2f} EGP")
-            await customer_bot().send_message(u["telegram_id"], note)
-        except TelegramError:
-            pass
-
-
-def build_app():
-    db.init_db()
-    app = ApplicationBuilder().token(config.ADMIN_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    return app
-
-
-if __name__ == "__main__":
-    application = build_app()
-    log.info("Admin bot starting...")
-    application.run_polling()
+    e
