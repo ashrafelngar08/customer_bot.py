@@ -322,6 +322,21 @@ def get_user(telegram_id: int):
         return dict(row) if row else None
 
 
+def find_user(identifier: str):
+    """A customer by Telegram id (digits) or @username (case-insensitive,
+    '@' optional). Newest record wins if a stale duplicate username exists."""
+    ident = str(identifier).strip().lstrip("@").strip()
+    if not ident:
+        return None
+    with get_conn() as conn:
+        if ident.isdigit():
+            row = conn.execute("SELECT * FROM users WHERE telegram_id=?", (int(ident),)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM users WHERE LOWER(username)=LOWER(?) ORDER BY id DESC LIMIT 1",
+                               (ident,)).fetchone()
+        return dict(row) if row else None
+
+
 def get_user_by_id(user_id: int):
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
